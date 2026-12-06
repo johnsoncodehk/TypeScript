@@ -888,3 +888,108 @@ func TestSpansAcrossContiguousVerbatimSegmentsWithFeatures(t *testing.T) {
 		assert.Equal(t, mapped.Fidelity, spanmap.FidelityApproximate)
 	}
 }
+
+func TestOriginalToVirtualProjections(t *testing.T) {
+	t.Parallel()
+
+	verbatim := func(virtualStart, originalStart, length core.TextPos) spanmap.Segment {
+		return spanmap.Segment{VirtualStart: virtualStart, VirtualEnd: virtualStart + length, OriginalStart: originalStart, OriginalEnd: originalStart + length, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureHover}
+	}
+	atom := func(virtualStart, virtualEnd, originalStart, originalEnd core.TextPos) spanmap.Segment {
+		return spanmap.Segment{VirtualStart: virtualStart, VirtualEnd: virtualEnd, OriginalStart: originalStart, OriginalEnd: originalEnd, Kind: spanmap.KindAtom, Features: spanmap.FeatureHover}
+	}
+	projection := func(position core.TextPos, fidelity spanmap.Fidelity, spanStart, spanEnd int) spanmap.Projection {
+		return spanmap.Projection{MappedPosition: spanmap.MappedPosition{Position: position, Fidelity: fidelity}, Span: core.NewTextRange(spanStart, spanEnd)}
+	}
+
+	for _, test := range []struct {
+		name     string
+		segments []spanmap.Segment
+		position core.TextPos
+		want     []spanmap.Projection
+	}{
+		{
+			// original `+foo`, virtual `+wrap(foo);`: the start of `foo` is also the end of `+`.
+			name:     "end of one segment and start of another",
+			segments: []spanmap.Segment{verbatim(0, 0, 1), verbatim(6, 1, 3)},
+			position: 1,
+			want:     []spanmap.Projection{projection(1, spanmap.FidelityExact, 0, 1), projection(6, spanmap.FidelityExact, 6, 9)},
+		},
+		{
+			// The same texts with `foo` cut into `f` and `oo`, which are contiguous in both texts.
+			name:     "span covers contiguous verbatim segments",
+			segments: []spanmap.Segment{verbatim(0, 0, 1), verbatim(6, 1, 1), verbatim(7, 2, 2)},
+			position: 1,
+			want:     []spanmap.Projection{projection(1, spanmap.FidelityExact, 0, 1), projection(6, spanmap.FidelityExact, 6, 9)},
+		},
+		{
+			name:     "one projection at a cut between contiguous verbatim segments",
+			segments: []spanmap.Segment{verbatim(0, 0, 1), verbatim(6, 1, 1), verbatim(7, 2, 2)},
+			position: 2,
+			want:     []spanmap.Projection{projection(7, spanmap.FidelityExact, 6, 9)},
+		},
+		{
+			// original `+foo`, virtual `+foo;`.
+			name:     "segments contiguous in both texts",
+			segments: []spanmap.Segment{verbatim(0, 0, 1), verbatim(1, 1, 3)},
+			position: 1,
+			want:     []spanmap.Projection{projection(1, spanmap.FidelityExact, 0, 4)},
+		},
+		{
+			name:     "segments contiguous in the virtual text only",
+			segments: []spanmap.Segment{verbatim(0, 0, 3), verbatim(3, 10, 3)},
+			position: 3,
+			want:     []spanmap.Projection{projection(3, spanmap.FidelityExact, 0, 3)},
+		},
+		{
+			name:     "zero-length segment",
+			segments: []spanmap.Segment{verbatim(0, 0, 2), verbatim(5, 3, 0), verbatim(8, 6, 2)},
+			position: 3,
+			want:     []spanmap.Projection{projection(5, spanmap.FidelityExact, 5, 5)},
+		},
+		{
+			name:     "atom",
+			segments: []spanmap.Segment{atom(4, 9, 10, 13)},
+			position: 11,
+			want:     []spanmap.Projection{projection(4, spanmap.FidelityAtom, 4, 9)},
+		},
+		{
+			name:     "two atoms meeting at the projected position",
+			segments: []spanmap.Segment{atom(0, 3, 0, 5), atom(3, 6, 5, 8)},
+			position: 5,
+			want:     []spanmap.Projection{projection(3, spanmap.FidelityAtom, 0, 6)},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			m := spanmap.New(test.segments)
+			got := m.OriginalToVirtualProjections(test.position, spanmap.FeatureHover)
+			assert.Equal(t, len(got), len(test.want))
+			for i := range got {
+				assert.Equal(t, got[i], test.want[i])
+			}
+			positions := m.OriginalToVirtualPositions(test.position, spanmap.FeatureHover)
+			assert.Equal(t, len(positions), len(got))
+			for i := range positions {
+				assert.Equal(t, positions[i], got[i].MappedPosition)
+			}
+		})
+	}
+
+	// An atom and a verbatim segment meeting at the projected position differ in fidelity and stay apart.
+	mixed := spanmap.New([]spanmap.Segment{atom(0, 3, 0, 5), verbatim(3, 5, 3)})
+	for _, got := range mixed.OriginalToVirtualProjections(5, spanmap.FeatureHover) {
+		if got.Fidelity == spanmap.FidelityAtom {
+			assert.Equal(t, got, projection(3, spanmap.FidelityAtom, 0, 3))
+		} else {
+			assert.Equal(t, got, projection(3, spanmap.FidelityExact, 3, 6))
+		}
+	}
+	assert.Equal(t, len(mixed.OriginalToVirtualProjections(5, spanmap.FeatureHover)), 2)
+
+	var unmapped *spanmap.SpanMap
+	identity := unmapped.OriginalToVirtualProjections(7, spanmap.FeatureHover)
+	assert.Equal(t, len(identity), 1)
+	assert.Equal(t, identity[0].MappedPosition, spanmap.MappedPosition{Position: 7, Fidelity: spanmap.FidelityExact})
+	assert.Assert(t, core.NewTextRange(0, 1<<30).ContainedBy(identity[0].Span))
+}

@@ -1,0 +1,9 @@
+// === goToDefinition ===
+// === /globals.d.ts ===
+// declare function wrap<T>(value: T): T;
+// <|declare const [|foo|]: number;|>
+// 
+
+// === /wrapped-name-cut.cut ===
+// +/*GOTO DEF*/foo
+// 

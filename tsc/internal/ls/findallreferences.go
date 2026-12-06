@@ -656,7 +656,7 @@ func (l *LanguageService) provideSymbolsAndEntries(ctx context.Context, uri lspr
 	var combined SymbolAndEntriesData
 	var ok bool
 	for _, mapped := range positions {
-		if !mapped.Fidelity.IsSingleSegment() {
+		if !mapped.Fidelity.IsSingleSegment() || !tokenIsInProjection(mapped) {
 			continue
 		}
 		data, found := l.provideSymbolsAndEntriesAtPosition(ctx, program, mapped.Script, int(mapped.Position), isRename, implementations)

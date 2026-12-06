@@ -39,7 +39,7 @@ func (l *LanguageService) provideDefinitionWorker(
 	positions := l.converters.FromLSPPositionForSourceFile(file, position, spanmap.FeatureDefinition)
 	results := make([]lsproto.DefinitionResponse, 0, len(positions))
 	for _, mapped := range positions {
-		if mapped.Fidelity.IsSingleSegment() {
+		if mapped.Fidelity.IsSingleSegment() && tokenIsInProjection(mapped) {
 			results = append(results, l.provideDefinitionAtPosition(ctx, program, mapped.Script, mapped.Position, clientSupportsLink))
 		}
 	}

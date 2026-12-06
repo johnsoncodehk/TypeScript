@@ -1,0 +1,9 @@
+// === findAllReferences ===
+// === /globals.d.ts ===
+// declare function wrap<T>(value: T): T;
+// declare const [|foo|]: number;
+// 
+
+// === /wrapped-split.cut ===
+// +/*FIND ALL REFS*/[|foo|]
+// 

@@ -82,7 +82,7 @@ func (l *LanguageService) GetRenameInfo(ctx context.Context, newName string, doc
 	program, sourceFile := l.getProgramAndFile(documentURI)
 	positions := l.converters.FromLSPPositionForSourceFile(sourceFile, position, spanmap.FeatureRename)
 	for _, mapped := range positions {
-		if !mapped.Fidelity.IsExact() {
+		if !mapped.Fidelity.IsExact() || !tokenIsInProjection(mapped) {
 			continue
 		}
 		sourceFile := mapped.Script

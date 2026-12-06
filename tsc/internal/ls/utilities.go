@@ -1343,6 +1343,22 @@ func toContextRange(textRange *core.TextRange, contextFile *ast.SourceFile, cont
 	return nil
 }
 
+// tokenIsInProjection reports whether the token at a projected position lies in the text that projected the
+// position. In a content-mapped file, a position at the end of one mapped span and the start of another is
+// projected through each, and the token next to one of the projections can be code that the mapper generated
+// between the two:
+//
+//	original:   +foo             hover at the start of `foo`
+//	virtual:    +wrap(foo);      projections: after `+` (the token there is `wrap`), and before `foo`
+//
+// No original text maps to `wrap`, so the request must not answer for it. The token's range is the one
+// reported for it (a string literal without its quotes). A position that touches no token belongs to the
+// file as a whole and is accepted.
+func tokenIsInProjection(projection lsconv.MappedPosition[*ast.SourceFile]) bool {
+	node := astnav.GetTouchingPropertyName(projection.Script, int(projection.Position))
+	return ast.IsSourceFile(node) || getRangeOfNode(node, projection.Script, nil /*endNode*/).ContainedBy(projection.Span)
+}
+
 func getReferenceAtPosition(sourceFile *ast.SourceFile, position int, program *compiler.Program) *refInfo {
 	if referencePath := findReferenceInPosition(sourceFile.ReferencedFiles, position); referencePath != nil {
 		if file := program.GetSourceFileFromReference(sourceFile, referencePath); file != nil {

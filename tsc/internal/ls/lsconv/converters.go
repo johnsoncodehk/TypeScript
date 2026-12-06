@@ -32,9 +32,12 @@ type MappedSpan[T Script] struct {
 	spanmap.MappedSpan
 }
 
+// MappedPosition is a position in Script that an LSP position projects to. Span is the range of Script's
+// text that the LSP position was projected through (see [spanmap.Projection]); a token found at Position
+// belongs to the LSP position only if it lies in Span.
 type MappedPosition[T Script] struct {
 	Script T
-	spanmap.MappedPosition
+	spanmap.Projection
 }
 
 // Script is a source text the converters operate over. For a content-mapped file, Text() is the content
@@ -240,20 +243,20 @@ func (c *Converters) lspPositionToVirtualForScripts[T Script](scripts []T, posit
 	result := make([]MappedPosition[T], 0, len(scripts))
 	for _, script := range scripts {
 		for _, mapped := range c.lspPositionToVirtual(script, position, feature) {
-			result = append(result, MappedPosition[T]{Script: script, MappedPosition: mapped})
+			result = append(result, MappedPosition[T]{Script: script, Projection: mapped})
 		}
 	}
 	return result
 }
 
-func (c *Converters) lspPositionToVirtual(script Script, position lsproto.Position, feature spanmap.Feature) []spanmap.MappedPosition {
+func (c *Converters) lspPositionToVirtual(script Script, position lsproto.Position, feature spanmap.Feature) []spanmap.Projection {
 	spans := script.SpanMap()
 	if spans == nil {
-		return []spanmap.MappedPosition{{Position: c.lineAndCharacterToPosition(script, position), Fidelity: spanmap.FidelityExact}}
+		return spans.OriginalToVirtualProjections(c.lineAndCharacterToPosition(script, position), feature)
 	}
 	original := originalTextScript{fileName: script.OriginalFileName(), text: script.OriginalText()}
 	origOffset := c.lineAndCharacterToPosition(original, position)
-	return spans.OriginalToVirtualPositions(origOffset, feature)
+	return spans.OriginalToVirtualProjections(origOffset, feature)
 }
 
 // virtualRangeToOriginal maps a content mapper's virtual range back to its original text.

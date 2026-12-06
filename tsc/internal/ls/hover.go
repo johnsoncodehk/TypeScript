@@ -37,7 +37,7 @@ func (l *LanguageService) ProvideHover(ctx context.Context, params *lsproto.Hove
 	positions := l.converters.FromLSPPositionForSourceFile(file, params.Position, spanmap.FeatureHover)
 	var hovers []*lsproto.Hover
 	for _, projection := range positions {
-		if !projection.Fidelity.IsSingleSegment() {
+		if !projection.Fidelity.IsSingleSegment() || !tokenIsInProjection(projection) {
 			continue
 		}
 		file = projection.Script

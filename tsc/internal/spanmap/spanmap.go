@@ -8,6 +8,7 @@ package spanmap
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"sync"
@@ -339,6 +340,19 @@ func (m *SpanMap) isContiguousVerbatim(first int, last int) bool {
 	return m.segments[first].Kind == KindVerbatim
 }
 
+// mappedTextSpan returns the virtual range of the mapped text that the segment at index belongs to: the
+// segment itself, extended over the verbatim segments contiguous with it in both texts.
+func (m *SpanMap) mappedTextSpan(index int) core.TextRange {
+	first, last := index, index
+	for first > 0 && continuesVerbatim(&m.segments[first-1], &m.segments[first]) {
+		first--
+	}
+	for last+1 < len(m.segments) && continuesVerbatim(&m.segments[last], &m.segments[last+1]) {
+		last++
+	}
+	return core.NewTextRange(int(m.segments[first].VirtualStart), int(m.segments[last].VirtualEnd))
+}
+
 // virtualIndexOf returns the index of segment in virtual order.
 func (m *SpanMap) virtualIndexOf(segment Segment) int {
 	index, _ := slices.BinarySearchFunc(m.segments, segment.VirtualStart, func(s Segment, start core.TextPos) int {
@@ -386,19 +400,55 @@ func (m *SpanMap) mapHigh(pos core.TextPos, idx int, in bool) core.TextPos {
 	return seg.OriginalEnd
 }
 
+// Projection is the virtual projection of an original position together with Span, the virtual range of the
+// mapped text the position was projected through: an atom, or a verbatim segment with the verbatim segments
+// contiguous with it in both texts.
+//
+// A position at the end of one segment and the start of another has a projection through each. The two
+// positions may be far apart in the virtual text, with text between them that the mapper generated and that
+// no original text corresponds to:
+//
+//	original:   +foo             `+` [0,1), `foo` [1,4)
+//	             ^ position 1
+//
+//	virtual:    +wrap(foo);      `+` [0,1), `foo` [6,9)
+//	             ^    ^
+//	             |    position 6, Span [6,9)
+//	             position 1, Span [0,1)
+//
+// The virtual position 1 is also the start of `wrap`, which is outside Span: the original position stands
+// for the end of `+` there, not for the generated call.
+type Projection struct {
+	MappedPosition
+	Span core.TextRange
+}
+
 // OriginalToVirtualPositions returns every virtual projection of an original position whose segment
 // participates in feature. Segment ends are inclusive for point mapping, so a position shared by adjacent
 // original spans returns projections from both sides. Results are ordered by virtual position. It returns
 // no results for an uncovered position or when all touching segments reject feature. A nil SpanMap maps identically.
 func (m *SpanMap) OriginalToVirtualPositions(pos core.TextPos, feature Feature) []MappedPosition {
+	return core.Map(m.OriginalToVirtualProjections(pos, feature), func(projection Projection) MappedPosition {
+		return projection.MappedPosition
+	})
+}
+
+// OriginalToVirtualProjections is [SpanMap.OriginalToVirtualPositions] with, for each position, the virtual
+// range of the mapped text that projected it. Segments that project to the same virtual position with the
+// same fidelity meet at that position and give one projection spanning them. A nil SpanMap maps identically,
+// as one unbounded verbatim segment.
+func (m *SpanMap) OriginalToVirtualProjections(pos core.TextPos, feature Feature) []Projection {
 	if m == nil {
-		return []MappedPosition{{Position: pos, Fidelity: FidelityExact}}
+		return []Projection{{
+			MappedPosition: MappedPosition{Position: pos, Fidelity: FidelityExact},
+			Span:           core.NewTextRange(0, math.MaxInt32),
+		}}
 	}
 	groups := m.origIndex().segmentGroupsAtOriginalPosition(pos)
 	if len(groups) == 0 {
 		return nil
 	}
-	var results []MappedPosition
+	var results []Projection
 	for _, group := range groups {
 		for _, segment := range group.segments {
 			if !supportsFeature(segment, feature) {
@@ -413,12 +463,16 @@ func (m *SpanMap) OriginalToVirtualPositions(pos core.TextPos, feature Feature) 
 			} else {
 				mapped.Position = segment.VirtualStart
 			}
-			if !slices.Contains(results, mapped) {
-				results = append(results, mapped)
+			span := m.mappedTextSpan(m.virtualIndexOf(segment))
+			if index := slices.IndexFunc(results, func(result Projection) bool { return result.MappedPosition == mapped }); index >= 0 {
+				existing := results[index].Span
+				results[index].Span = core.NewTextRange(min(existing.Pos(), span.Pos()), max(existing.End(), span.End()))
+			} else {
+				results = append(results, Projection{MappedPosition: mapped, Span: span})
 			}
 		}
 	}
-	slices.SortFunc(results, func(a, b MappedPosition) int { return int(a.Position - b.Position) })
+	slices.SortFunc(results, func(a, b Projection) int { return int(a.Position - b.Position) })
 	return results
 }
 
