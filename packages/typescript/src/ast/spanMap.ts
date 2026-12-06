@@ -33,7 +33,10 @@ export class SpanMap {
             .sort((left, right) => left.virtualStart - right.virtualStart);
     }
 
-    /** Reports whether a mapping is a precise, edit-safe projection through one verbatim segment. */
+    /**
+     * Reports whether a mapping is a precise, edit-safe projection through one verbatim segment, or through
+     * verbatim segments that are contiguous in both texts.
+     */
     static isExact(fidelity: SpanMapFidelity): boolean {
         return fidelity === SpanMapFidelity.Exact;
     }
@@ -51,6 +54,8 @@ export class SpanMap {
     /**
      * Maps a virtual range to original text. Gaps map to insertion points with `None` fidelity,
      * and ranges crossing segment boundaries map their endpoints with `Approximate` fidelity.
+     * Verbatim segments that are contiguous in both texts map a range as one segment does, with `Exact`
+     * fidelity: where the mapper cut between them does not matter.
      */
     virtualToOriginalSpan(range: ReadonlyTextRange): MappedRange {
         return this.mapRange(range, this.segments, /*reverse*/ false);
@@ -98,9 +103,10 @@ export class SpanMap {
 
     /**
      * Returns every feature-compatible virtual projection of an original range.
-     * A range contained by one or more segments produces one exact or atom result per matching segment.
+     * A range contained by one or more segments produces one exact or atom result per matching segment. So does
+     * a range contained by verbatim segments that are contiguous in both texts; they map as one segment does.
      *
-     * A range that starts in one group and ends in another can have several possible virtual ranges. For
+     * Otherwise, a range that starts in one group and ends in another can have several possible virtual ranges. For
      * example, suppose two original segments are each copied twice into the virtual text:
      *
      * ```text
@@ -132,13 +138,10 @@ export class SpanMap {
         const startSegments = segmentsAtOriginalPosition(originalIndex, start);
         const endSegments = segmentsAtOriginalPosition(originalIndex, lastCharacter);
         if (!startSegments || !endSegments) return [];
-        const containing = startSegments.filter(segment => end <= segment.originalEnd);
-        if (containing.length > 0) {
-            const results = [...originalToVirtualSpansInSegments(containing, start, end, feature)];
-            if (results.length > 0) {
-                results.sort((left, right) => left.range.pos - right.range.pos);
-                return results;
-            }
+        const results = originalToVirtualSpansInSegments(this.segments, startSegments, start, end, feature);
+        if (results.length > 0) {
+            results.sort((left, right) => left.range.pos - right.range.pos);
+            return results;
         }
         const starts = [...originalStartProjections(startSegments, start, feature)].sort((left, right) => left - right);
         const ends = [...originalEndProjections(endSegments, end, feature)].sort((left, right) => left - right);
@@ -175,6 +178,12 @@ export class SpanMap {
             }
             const position = insertionPoint(segments, startIndex, reverse);
             return { range: { pos: position, end: position }, fidelity: SpanMapFidelity.None };
+        }
+
+        if (startInside && endInside && isContiguousVerbatim(segments, startIndex, endIndex)) {
+            const mappedStart = mapVerbatimPosition(segments[startIndex], start, reverse);
+            const mappedEnd = Math.max(mappedStart, mapVerbatimPosition(segments[endIndex], end, reverse));
+            return { range: { pos: mappedStart, end: mappedEnd }, fidelity: SpanMapFidelity.Exact };
         }
 
         const mappedStart = mapBoundary(segments, start, startIndex, startInside, reverse, /*high*/ false);
@@ -282,18 +291,72 @@ function originalEndProjections(segments: readonly NormalizedSpanMapSegment[], e
         );
 }
 
-/** Maps a range fully contained by each segment. */
-function originalToVirtualSpansInSegments(segments: readonly NormalizedSpanMapSegment[], start: number, end: number, feature: SpanMapFeature): readonly MappedRange[] {
-    return segments
-        .filter(segment => supportsFeature(segment, feature))
-        .map(segment => {
-            if (segment.kind === SpanMapKind.Verbatim) {
-                const mappedStart = mapVerbatimPosition(segment, start, /*reverse*/ true);
-                const mappedEnd = Math.max(mappedStart, mapVerbatimPosition(segment, end, /*reverse*/ true));
-                return { range: { pos: mappedStart, end: mappedEnd }, fidelity: SpanMapFidelity.Exact };
+/**
+ * Maps the range from `start` to `end` through each of `startSegments`, the segments containing `start`, that
+ * contains the whole range: an atom by itself, a verbatim segment together with the verbatim segments that
+ * continue it. Every segment the range passes through must participate in `feature`.
+ */
+function originalToVirtualSpansInSegments(
+    virtualSegments: readonly NormalizedSpanMapSegment[],
+    startSegments: readonly NormalizedSpanMapSegment[],
+    start: number,
+    end: number,
+    feature: SpanMapFeature,
+): MappedRange[] {
+    const results: MappedRange[] = [];
+    for (const segment of startSegments) {
+        if (!supportsFeature(segment, feature)) continue;
+        if (segment.kind !== SpanMapKind.Verbatim) {
+            if (end <= segment.originalEnd) {
+                results.push({ range: { pos: segment.virtualStart, end: segment.virtualEnd }, fidelity: SpanMapFidelity.Atom });
             }
-            return { range: { pos: segment.virtualStart, end: segment.virtualEnd }, fidelity: SpanMapFidelity.Atom };
-        });
+            continue;
+        }
+        let last = segment;
+        if (end > segment.originalEnd) {
+            let index = virtualIndexOf(virtualSegments, segment);
+            while (
+                end > virtualSegments[index].originalEnd && index + 1 < virtualSegments.length
+                && continuesVerbatim(virtualSegments[index], virtualSegments[index + 1]) && supportsFeature(virtualSegments[index + 1], feature)
+            ) {
+                index++;
+            }
+            last = virtualSegments[index];
+            if (end > last.originalEnd) continue;
+        }
+        const mappedStart = mapVerbatimPosition(segment, start, /*reverse*/ true);
+        const mappedEnd = Math.max(mappedStart, mapVerbatimPosition(last, end, /*reverse*/ true));
+        if (!results.some(result => result.fidelity === SpanMapFidelity.Exact && result.range.pos === mappedStart && result.range.end === mappedEnd)) {
+            results.push({ range: { pos: mappedStart, end: mappedEnd }, fidelity: SpanMapFidelity.Exact });
+        }
+    }
+    return results;
+}
+
+/**
+ * Reports whether `next` continues `previous`: both are verbatim, and `next` starts where `previous` ends in
+ * the virtual text and in the original text. Features are not compared; they say whether a segment takes
+ * part in a request, not where its text is.
+ */
+function continuesVerbatim(previous: SpanMapSegment, next: SpanMapSegment): boolean {
+    return previous.kind === SpanMapKind.Verbatim && next.kind === SpanMapKind.Verbatim
+        && previous.virtualEnd === next.virtualStart && previous.originalEnd === next.originalStart;
+}
+
+/** Reports whether the segments from `first` through `last` are verbatim and each continues the one before it. */
+function isContiguousVerbatim(segments: readonly SpanMapSegment[], first: number, last: number): boolean {
+    for (let index = first; index < last; index++) {
+        if (!continuesVerbatim(segments[index], segments[index + 1])) return false;
+    }
+    return segments[first].kind === SpanMapKind.Verbatim;
+}
+
+/** Returns the index of `segment` in virtual order. */
+function virtualIndexOf(segments: readonly NormalizedSpanMapSegment[], segment: NormalizedSpanMapSegment): number {
+    let [index] = segmentIndexAt(segments, segment.virtualStart, /*reverse*/ false);
+    // A zero-length segment shares its virtual start with the segment after it.
+    while (segments[index] !== segment) index++;
+    return index;
 }
 
 /** Reports whether two segments belong to the same duplicate group. */

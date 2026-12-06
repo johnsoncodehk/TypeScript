@@ -479,9 +479,10 @@ func TestOriginalToVirtualOverlapFallsBackFromDisabledContainer(t *testing.T) {
 		{VirtualStart: 13, VirtualEnd: 16, OriginalStart: 3, OriginalEnd: 6, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureHover},
 	})
 
+	// The two hover segments are contiguous in both texts, so they map the range as one segment does.
 	spans := m.OriginalToVirtualSpans(core.NewTextRange(1, 5), spanmap.FeatureHover)
 	assert.Equal(t, len(spans), 1)
-	assert.Equal(t, spans[0], spanmap.MappedSpan{Span: core.NewTextRange(11, 15), Fidelity: spanmap.FidelityApproximate})
+	assert.Equal(t, spans[0], spanmap.MappedSpan{Span: core.NewTextRange(11, 15), Fidelity: spanmap.FidelityExact})
 }
 
 func TestOriginalToVirtualCrossGroupProjections(t *testing.T) {
@@ -494,13 +495,27 @@ func TestOriginalToVirtualCrossGroupProjections(t *testing.T) {
 		{VirtualStart: 12, VirtualEnd: 14, OriginalStart: 2, OriginalEnd: 4, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureHover},
 	})
 
+	// Each copy is contiguous in both texts, so each maps the range as one segment does.
 	spans := m.OriginalToVirtualSpans(core.NewTextRange(1, 3), spanmap.FeatureHover)
 	assert.Equal(t, len(spans), 2)
 	assert.Equal(t, spans[0].Span, core.NewTextRange(1, 3))
 	assert.Equal(t, spans[1].Span, core.NewTextRange(11, 13))
 	for _, mapped := range spans {
-		assert.Equal(t, mapped.Fidelity, spanmap.FidelityApproximate)
+		assert.Equal(t, mapped.Fidelity, spanmap.FidelityExact)
 	}
+
+	// With one synthesized character between the two segments of each copy, the copies are paired by
+	// proximity and the results are approximate.
+	separated := spanmap.New([]spanmap.Segment{
+		{VirtualStart: 0, VirtualEnd: 2, OriginalStart: 0, OriginalEnd: 2, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureHover},
+		{VirtualStart: 3, VirtualEnd: 5, OriginalStart: 2, OriginalEnd: 4, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureHover},
+		{VirtualStart: 10, VirtualEnd: 12, OriginalStart: 0, OriginalEnd: 2, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureHover},
+		{VirtualStart: 13, VirtualEnd: 15, OriginalStart: 2, OriginalEnd: 4, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureHover},
+	})
+	spans = separated.OriginalToVirtualSpans(core.NewTextRange(1, 3), spanmap.FeatureHover)
+	assert.Equal(t, len(spans), 2)
+	assert.Equal(t, spans[0], spanmap.MappedSpan{Span: core.NewTextRange(1, 4), Fidelity: spanmap.FidelityApproximate})
+	assert.Equal(t, spans[1], spanmap.MappedSpan{Span: core.NewTextRange(11, 14), Fidelity: spanmap.FidelityApproximate})
 }
 
 func TestOriginalToVirtualExplicitZeroFeatures(t *testing.T) {
@@ -781,4 +796,95 @@ func TestValidateNilIsValid(t *testing.T) {
 	t.Parallel()
 	var m *spanmap.SpanMap
 	assert.Assert(t, m.Validate("abc", "abc") == nil)
+}
+
+func TestSpansAcrossContiguousVerbatimSegments(t *testing.T) {
+	t.Parallel()
+
+	// original:  obj.fo        at [0,6)
+	// virtual:   obj.fo        at [10,16), cut into `obj`, `.` and `fo`
+	//
+	// The three segments are contiguous in both texts, so they map every range as the single segment
+	// [10,16) -> [0,6) does.
+	split := spanmap.New([]spanmap.Segment{
+		{VirtualStart: 10, VirtualEnd: 13, OriginalStart: 0, OriginalEnd: 3, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureAll},
+		{VirtualStart: 13, VirtualEnd: 14, OriginalStart: 3, OriginalEnd: 4, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureAll},
+		{VirtualStart: 14, VirtualEnd: 16, OriginalStart: 4, OriginalEnd: 6, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureAll},
+	})
+	joined := spanmap.New([]spanmap.Segment{
+		{VirtualStart: 10, VirtualEnd: 16, OriginalStart: 0, OriginalEnd: 6, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureAll},
+	})
+	for _, virtual := range []core.TextRange{core.NewTextRange(13, 16), core.NewTextRange(10, 16), core.NewTextRange(12, 15), core.NewTextRange(13, 14)} {
+		want, wantFidelity := joined.VirtualToOriginalSpan(virtual)
+		assert.Equal(t, wantFidelity, spanmap.FidelityExact)
+		got, fidelity := split.VirtualToOriginalSpan(virtual)
+		assert.Equal(t, got, want)
+		assert.Equal(t, fidelity, spanmap.FidelityExact)
+		back := split.OriginalToVirtualSpans(want, spanmap.FeatureHover)
+		assert.Equal(t, len(back), 1)
+		assert.Equal(t, back[0], spanmap.MappedSpan{Span: virtual, Fidelity: spanmap.FidelityExact})
+	}
+}
+
+func TestSpansAcrossSegmentsThatAreNotContiguous(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name     string
+		segments []spanmap.Segment
+	}{
+		{
+			name: "gap in the virtual text",
+			segments: []spanmap.Segment{
+				{VirtualStart: 10, VirtualEnd: 13, OriginalStart: 0, OriginalEnd: 3, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureAll},
+				{VirtualStart: 14, VirtualEnd: 17, OriginalStart: 3, OriginalEnd: 6, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureAll},
+			},
+		},
+		{
+			name: "gap in the original text",
+			segments: []spanmap.Segment{
+				{VirtualStart: 10, VirtualEnd: 13, OriginalStart: 0, OriginalEnd: 3, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureAll},
+				{VirtualStart: 13, VirtualEnd: 16, OriginalStart: 4, OriginalEnd: 7, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureAll},
+			},
+		},
+		{
+			name: "atom",
+			segments: []spanmap.Segment{
+				{VirtualStart: 10, VirtualEnd: 13, OriginalStart: 0, OriginalEnd: 3, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureAll},
+				{VirtualStart: 13, VirtualEnd: 16, OriginalStart: 3, OriginalEnd: 6, Kind: spanmap.KindAtom, Features: spanmap.FeatureAll},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			m := spanmap.New(test.segments)
+			first, second := test.segments[0], test.segments[1]
+			_, fidelity := m.VirtualToOriginalSpan(core.NewTextRange(int(first.VirtualStart)+1, int(second.VirtualEnd)-1))
+			assert.Equal(t, fidelity, spanmap.FidelityApproximate)
+			for _, mapped := range m.OriginalToVirtualSpans(core.NewTextRange(int(first.OriginalStart)+1, int(second.OriginalEnd)-1), spanmap.FeatureHover) {
+				assert.Equal(t, mapped.Fidelity, spanmap.FidelityApproximate)
+			}
+		})
+	}
+}
+
+func TestSpansAcrossContiguousVerbatimSegmentsWithFeatures(t *testing.T) {
+	t.Parallel()
+
+	// The `.` takes part in no feature. Edit mapping does not look at features; feature mapping does.
+	m := spanmap.New([]spanmap.Segment{
+		{VirtualStart: 10, VirtualEnd: 13, OriginalStart: 0, OriginalEnd: 3, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureAll},
+		{VirtualStart: 13, VirtualEnd: 14, OriginalStart: 3, OriginalEnd: 4, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureNone},
+		{VirtualStart: 14, VirtualEnd: 16, OriginalStart: 4, OriginalEnd: 6, Kind: spanmap.KindVerbatim, Features: spanmap.FeatureAll},
+	})
+
+	got, fidelity := m.VirtualToOriginalSpan(core.NewTextRange(13, 16))
+	assert.Equal(t, got, core.NewTextRange(3, 6))
+	assert.Equal(t, fidelity, spanmap.FidelityExact)
+	_, fidelity = m.VirtualToOriginalSpanForFeature(core.NewTextRange(13, 16), spanmap.FeatureHover)
+	assert.Equal(t, fidelity, spanmap.FidelityNone)
+	assert.Equal(t, len(m.OriginalToVirtualSpans(core.NewTextRange(3, 6), spanmap.FeatureHover)), 0)
+	for _, mapped := range m.OriginalToVirtualSpans(core.NewTextRange(2, 6), spanmap.FeatureHover) {
+		assert.Equal(t, mapped.Fidelity, spanmap.FidelityApproximate)
+	}
 }

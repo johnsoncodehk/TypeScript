@@ -180,8 +180,9 @@ describe("SpanMap", { concurrency: areTestsFiltered() }, () => {
             { virtualStart: 13, virtualEnd: 16, originalStart: 3, originalEnd: 6, kind: SpanMapKind.Verbatim, features: SpanMapFeature.Hover },
         ]);
 
+        // The two hover segments are contiguous in both texts, so they map the range as one segment does.
         assert.deepEqual(overlapping.originalToVirtualSpans({ pos: 1, end: 5 }, SpanMapFeature.Hover), [
-            { range: { pos: 11, end: 15 }, fidelity: SpanMapFidelity.Approximate },
+            { range: { pos: 11, end: 15 }, fidelity: SpanMapFidelity.Exact },
         ]);
     });
 
@@ -193,10 +194,81 @@ describe("SpanMap", { concurrency: areTestsFiltered() }, () => {
             { virtualStart: 12, virtualEnd: 14, originalStart: 2, originalEnd: 4, kind: SpanMapKind.Verbatim, features: SpanMapFeature.Hover },
         ]);
 
+        // Each copy is contiguous in both texts, so each maps the range as one segment does.
         assert.deepEqual(projections.originalToVirtualSpans({ pos: 1, end: 3 }, SpanMapFeature.Hover), [
-            { range: { pos: 1, end: 3 }, fidelity: SpanMapFidelity.Approximate },
-            { range: { pos: 11, end: 13 }, fidelity: SpanMapFidelity.Approximate },
+            { range: { pos: 1, end: 3 }, fidelity: SpanMapFidelity.Exact },
+            { range: { pos: 11, end: 13 }, fidelity: SpanMapFidelity.Exact },
         ]);
+
+        // With one synthesized character between the two segments of each copy, the copies are paired by
+        // proximity and the results are approximate.
+        const separated = new SpanMap([
+            { virtualStart: 0, virtualEnd: 2, originalStart: 0, originalEnd: 2, kind: SpanMapKind.Verbatim, features: SpanMapFeature.Hover },
+            { virtualStart: 3, virtualEnd: 5, originalStart: 2, originalEnd: 4, kind: SpanMapKind.Verbatim, features: SpanMapFeature.Hover },
+            { virtualStart: 10, virtualEnd: 12, originalStart: 0, originalEnd: 2, kind: SpanMapKind.Verbatim, features: SpanMapFeature.Hover },
+            { virtualStart: 13, virtualEnd: 15, originalStart: 2, originalEnd: 4, kind: SpanMapKind.Verbatim, features: SpanMapFeature.Hover },
+        ]);
+        assert.deepEqual(separated.originalToVirtualSpans({ pos: 1, end: 3 }, SpanMapFeature.Hover), [
+            { range: { pos: 1, end: 4 }, fidelity: SpanMapFidelity.Approximate },
+            { range: { pos: 11, end: 14 }, fidelity: SpanMapFidelity.Approximate },
+        ]);
+    });
+
+    test("maps ranges across contiguous verbatim segments as one segment does", () => {
+        // original:  obj.fo   at [0,6)
+        // virtual:   obj.fo   at [10,16), cut into `obj`, `.` and `fo`
+        const split = new SpanMap([
+            { virtualStart: 10, virtualEnd: 13, originalStart: 0, originalEnd: 3, kind: SpanMapKind.Verbatim },
+            { virtualStart: 13, virtualEnd: 14, originalStart: 3, originalEnd: 4, kind: SpanMapKind.Verbatim },
+            { virtualStart: 14, virtualEnd: 16, originalStart: 4, originalEnd: 6, kind: SpanMapKind.Verbatim },
+        ]);
+        const joined = new SpanMap([
+            { virtualStart: 10, virtualEnd: 16, originalStart: 0, originalEnd: 6, kind: SpanMapKind.Verbatim },
+        ]);
+        for (const range of [{ pos: 13, end: 16 }, { pos: 10, end: 16 }, { pos: 12, end: 15 }, { pos: 13, end: 14 }]) {
+            const want = joined.virtualToOriginalSpan(range);
+            assert.equal(want.fidelity, SpanMapFidelity.Exact);
+            assert.deepEqual(split.virtualToOriginalSpan(range), want);
+            assert.deepEqual(split.originalToVirtualSpans(want.range, SpanMapFeature.Hover), [{ range, fidelity: SpanMapFidelity.Exact }]);
+        }
+    });
+
+    test("keeps ranges across segments that are not contiguous approximate", () => {
+        const cases = {
+            "gap in the virtual text": [
+                { virtualStart: 10, virtualEnd: 13, originalStart: 0, originalEnd: 3, kind: SpanMapKind.Verbatim },
+                { virtualStart: 14, virtualEnd: 17, originalStart: 3, originalEnd: 6, kind: SpanMapKind.Verbatim },
+            ],
+            "gap in the original text": [
+                { virtualStart: 10, virtualEnd: 13, originalStart: 0, originalEnd: 3, kind: SpanMapKind.Verbatim },
+                { virtualStart: 13, virtualEnd: 16, originalStart: 4, originalEnd: 7, kind: SpanMapKind.Verbatim },
+            ],
+            "atom": [
+                { virtualStart: 10, virtualEnd: 13, originalStart: 0, originalEnd: 3, kind: SpanMapKind.Verbatim },
+                { virtualStart: 13, virtualEnd: 16, originalStart: 3, originalEnd: 6, kind: SpanMapKind.Atom },
+            ],
+        };
+        for (const [name, [first, second]] of Object.entries(cases)) {
+            const map = new SpanMap([first, second]);
+            assert.equal(map.virtualToOriginalSpan({ pos: first.virtualStart + 1, end: second.virtualEnd - 1 }).fidelity, SpanMapFidelity.Approximate, name);
+            for (const mapped of map.originalToVirtualSpans({ pos: first.originalStart + 1, end: second.originalEnd - 1 }, SpanMapFeature.Hover)) {
+                assert.equal(mapped.fidelity, SpanMapFidelity.Approximate, name);
+            }
+        }
+    });
+
+    test("edit mapping across contiguous verbatim segments ignores features", () => {
+        const map = new SpanMap([
+            { virtualStart: 10, virtualEnd: 13, originalStart: 0, originalEnd: 3, kind: SpanMapKind.Verbatim },
+            { virtualStart: 13, virtualEnd: 14, originalStart: 3, originalEnd: 4, kind: SpanMapKind.Verbatim, features: SpanMapFeature.None },
+            { virtualStart: 14, virtualEnd: 16, originalStart: 4, originalEnd: 6, kind: SpanMapKind.Verbatim },
+        ]);
+        assert.deepEqual(map.virtualToOriginalSpan({ pos: 13, end: 16 }), { range: { pos: 3, end: 6 }, fidelity: SpanMapFidelity.Exact });
+        assert.equal(map.virtualToOriginalSpanForFeature({ pos: 13, end: 16 }, SpanMapFeature.Hover).fidelity, SpanMapFidelity.None);
+        assert.deepEqual(map.originalToVirtualSpans({ pos: 3, end: 6 }, SpanMapFeature.Hover), []);
+        for (const mapped of map.originalToVirtualSpans({ pos: 2, end: 6 }, SpanMapFeature.Hover)) {
+            assert.equal(mapped.fidelity, SpanMapFidelity.Approximate);
+        }
     });
 
     test("explicit zero features disables original-to-virtual mapping", () => {

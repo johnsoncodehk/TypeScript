@@ -27,6 +27,7 @@ const (
 	UnmappedFoldingMapper         = "unmapped-folding-mapper"
 	HoistingMapper                = "hoisting-mapper"
 	DuplicateProjectionMapper     = "duplicate-projection-mapper"
+	SegmentBoundaryMapper         = "segment-boundary-mapper"
 )
 
 type handlerConstructor func(*ProjectLifecycle) ipc.Handler
@@ -51,6 +52,7 @@ var mapperHandlers = map[string]handlerConstructor{
 	UnmappedFoldingMapper:         func(*ProjectLifecycle) ipc.Handler { return unmappedFoldingHandler{} },
 	HoistingMapper:                func(*ProjectLifecycle) ipc.Handler { return hoistingHandler{} },
 	DuplicateProjectionMapper:     func(*ProjectLifecycle) ipc.Handler { return duplicateProjectionHandler{} },
+	SegmentBoundaryMapper:         func(*ProjectLifecycle) ipc.Handler { return segmentBoundaryHandler{} },
 }
 
 func handlerForMapper(command []string, lifecycle *ProjectLifecycle) (ipc.Handler, error) {

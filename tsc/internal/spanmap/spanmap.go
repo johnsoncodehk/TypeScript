@@ -18,8 +18,9 @@ import (
 
 const featureMask = FeatureAll
 
-// IsExact reports whether the mapping was fully faithful — the input fell within a single verbatim span —
-// so the result maps 1:1 and can host a text edit written back to the original.
+// IsExact reports whether the mapping was fully faithful — the input fell within a single verbatim span, or
+// within verbatim spans that are contiguous in both texts — so the result maps 1:1 and can host a text edit
+// written back to the original.
 func (f Fidelity) IsExact() bool {
 	return f == FidelityExact
 }
@@ -150,7 +151,17 @@ func (m *SpanMap) Segments() []Segment {
 
 // VirtualToOriginalSpan maps a virtual range to an original range, along with the fidelity of the result. A virtual
 // range that lies entirely in a gap between segments (or in an empty map) is synthesized: it maps to the
-// insertion point in the original with FidelityNone. A nil SpanMap maps identically.
+// insertion point in the original with FidelityNone. A range that crosses from one verbatim segment into the
+// next maps exactly when the segments are contiguous in both texts, because the map is then the same as for one
+// segment over the same text; where the mapper cut does not matter:
+//
+//	virtual:    obj . fo        [10,13) [13,14) [14,16)
+//	                [---)       range [13,16)
+//
+//	original:   obj . fo        [0,3)   [3,4)   [4,6)
+//	                [---)       range [3,6), exact
+//
+// A nil SpanMap maps identically.
 func (m *SpanMap) VirtualToOriginalSpan(r core.TextRange) (core.TextRange, Fidelity) {
 	if m == nil {
 		return r, FidelityExact
@@ -179,6 +190,13 @@ func (m *SpanMap) VirtualToOriginalSpan(r core.TextRange) (core.TextRange, Fidel
 		// Entirely within a single synthesized gap.
 		pos := m.insertionPoint(startIdx)
 		return core.NewTextRange(int(pos), int(pos)), FidelityNone
+	}
+
+	if startIn && endIn && m.isContiguousVerbatim(startIdx, endIdx) {
+		first, last := &m.segments[startIdx], &m.segments[endIdx]
+		origStart := clamp(first.OriginalStart+(virtualStart-first.VirtualStart), first.OriginalStart, first.OriginalEnd)
+		origEnd := clamp(last.OriginalStart+(virtualEnd-last.VirtualStart), origStart, last.OriginalEnd)
+		return core.NewTextRange(int(origStart), int(origEnd)), FidelityExact
 	}
 
 	origStart := m.mapLow(virtualStart, startIdx, startIn)
@@ -302,6 +320,37 @@ func (m *SpanMap) segmentIndexAt(pos core.TextPos) (int, bool) {
 	return prev, false
 }
 
+// continuesVerbatim reports whether next continues previous: both are verbatim, and next starts where previous
+// ends in the virtual text and in the original text. Features are not compared; they say whether a segment
+// takes part in a request, not where its text is.
+func continuesVerbatim(previous *Segment, next *Segment) bool {
+	return previous.Kind == KindVerbatim && next.Kind == KindVerbatim &&
+		previous.VirtualEnd == next.VirtualStart && previous.OriginalEnd == next.OriginalStart
+}
+
+// isContiguousVerbatim reports whether the segments from first through last are verbatim and each continues
+// the one before it.
+func (m *SpanMap) isContiguousVerbatim(first int, last int) bool {
+	for index := first; index < last; index++ {
+		if !continuesVerbatim(&m.segments[index], &m.segments[index+1]) {
+			return false
+		}
+	}
+	return m.segments[first].Kind == KindVerbatim
+}
+
+// virtualIndexOf returns the index of segment in virtual order.
+func (m *SpanMap) virtualIndexOf(segment Segment) int {
+	index, _ := slices.BinarySearchFunc(m.segments, segment.VirtualStart, func(s Segment, start core.TextPos) int {
+		return int(s.VirtualStart - start)
+	})
+	// A zero-length segment shares its virtual start with the segment after it.
+	for m.segments[index] != segment {
+		index++
+	}
+	return index
+}
+
 // insertionPoint returns the original offset where synthesized content following segment prev sits: the
 // original end of that segment, or 0 before the first segment.
 func (m *SpanMap) insertionPoint(prev int) core.TextPos {
@@ -374,9 +423,10 @@ func (m *SpanMap) OriginalToVirtualPositions(pos core.TextPos, feature Feature) 
 }
 
 // OriginalToVirtualSpans returns every feature-compatible virtual projection of an original range.
-// A range contained by one or more segments produces one exact or atom result per matching segment.
+// A range contained by one or more segments produces one exact or atom result per matching segment. So does
+// a range contained by verbatim segments that are contiguous in both texts; they map as one segment does.
 //
-// A range that starts in one group and ends in another can have several possible virtual ranges. For
+// Otherwise, a range that starts in one group and ends in another can have several possible virtual ranges. For
 // example, suppose two original segments are each copied twice into the virtual text:
 //
 //	original:   [ A ][ B ]
@@ -413,18 +463,9 @@ func (m *SpanMap) OriginalToVirtualSpans(r core.TextRange, feature Feature) []Ma
 	if !startInside || !endInside {
 		return nil
 	}
-	var containing []Segment
-	for _, segment := range startSegments {
-		if end <= segment.OriginalEnd {
-			containing = append(containing, segment)
-		}
-	}
-	if len(containing) > 0 {
-		results := originalToVirtualSpansInSegments(containing, start, end, feature)
-		if len(results) > 0 {
-			slices.SortFunc(results, func(a, b MappedSpan) int { return a.Span.Pos() - b.Span.Pos() })
-			return results
-		}
+	if results := m.originalToVirtualSpansInSegments(startSegments, start, end, feature); len(results) > 0 {
+		slices.SortFunc(results, func(a, b MappedSpan) int { return a.Span.Pos() - b.Span.Pos() })
+		return results
 	}
 	starts := originalStartProjections(startSegments, start, feature)
 	ends := originalEndProjections(endSegments, end, feature)
@@ -538,19 +579,39 @@ func originalEndProjections(segments []Segment, end core.TextPos, feature Featur
 	return results
 }
 
-// originalToVirtualSpansInSegments maps a range fully contained by each segment.
-func originalToVirtualSpansInSegments(segments []Segment, start core.TextPos, end core.TextPos, feature Feature) []MappedSpan {
-	results := make([]MappedSpan, 0, len(segments))
-	for _, segment := range segments {
+// originalToVirtualSpansInSegments maps the range from start to end through each of startSegments, the
+// segments containing start, that contains the whole range: an atom by itself, a verbatim segment together
+// with the verbatim segments that continue it. Every segment the range passes through must participate
+// in feature.
+func (m *SpanMap) originalToVirtualSpansInSegments(startSegments []Segment, start core.TextPos, end core.TextPos, feature Feature) []MappedSpan {
+	var results []MappedSpan
+	for _, segment := range startSegments {
 		if !supportsFeature(segment, feature) {
 			continue
 		}
-		if segment.Kind == KindVerbatim {
-			virtualStart := clamp(segment.VirtualStart+(start-segment.OriginalStart), segment.VirtualStart, segment.VirtualEnd)
-			virtualEnd := clamp(segment.VirtualStart+(end-segment.OriginalStart), virtualStart, segment.VirtualEnd)
-			results = append(results, MappedSpan{Span: core.NewTextRange(int(virtualStart), int(virtualEnd)), Fidelity: FidelityExact})
-		} else {
-			results = append(results, MappedSpan{Span: core.NewTextRange(int(segment.VirtualStart), int(segment.VirtualEnd)), Fidelity: FidelityAtom})
+		if segment.Kind != KindVerbatim {
+			if end <= segment.OriginalEnd {
+				results = append(results, MappedSpan{Span: core.NewTextRange(int(segment.VirtualStart), int(segment.VirtualEnd)), Fidelity: FidelityAtom})
+			}
+			continue
+		}
+		last := &segment
+		if end > segment.OriginalEnd {
+			index := m.virtualIndexOf(segment)
+			for end > m.segments[index].OriginalEnd && index+1 < len(m.segments) &&
+				continuesVerbatim(&m.segments[index], &m.segments[index+1]) && supportsFeature(m.segments[index+1], feature) {
+				index++
+			}
+			last = &m.segments[index]
+			if end > last.OriginalEnd {
+				continue
+			}
+		}
+		virtualStart := clamp(segment.VirtualStart+(start-segment.OriginalStart), segment.VirtualStart, segment.VirtualEnd)
+		virtualEnd := clamp(last.VirtualStart+(end-last.OriginalStart), virtualStart, last.VirtualEnd)
+		mapped := MappedSpan{Span: core.NewTextRange(int(virtualStart), int(virtualEnd)), Fidelity: FidelityExact}
+		if !slices.Contains(results, mapped) {
+			results = append(results, mapped)
 		}
 	}
 	return results

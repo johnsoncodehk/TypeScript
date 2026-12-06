@@ -232,7 +232,7 @@
                 {
                     "const": 0,
                     "title": "Exact",
-                    "description": "Span entirely within a single verbatim segment, mapped precisely."
+                    "description": "Span entirely within a single verbatim segment, or within verbatim segments contiguous in both texts, mapped precisely."
                 },
                 {
                     "const": 1,

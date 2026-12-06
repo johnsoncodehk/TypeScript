@@ -20,7 +20,8 @@ const (
 type Fidelity int32
 
 const (
-	// FidelityExact describes the span entirely within a single verbatim segment, mapped precisely.
+	// FidelityExact describes the span entirely within a single verbatim segment, or within verbatim segments contiguous in
+	// both texts, mapped precisely.
 	FidelityExact Fidelity = 0
 	// FidelityAtom describes the span within a single atom segment, mapped to that atom's span.
 	FidelityAtom Fidelity = 1
